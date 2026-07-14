@@ -1190,6 +1190,65 @@
                   class="moe-slider"
                 />
               </div>
+              <div class="form-group">
+                <label>最大回复 Tokens</label>
+                <input
+                  type="number"
+                  id="api-max-tokens"
+                  min="1"
+                  step="1"
+                  placeholder="2048"
+                  class="moe-input"
+                />
+              </div>
+              <div class="form-group">
+                <label class="toggle-switch-label">
+                  <span class="toggle-switch-text">移除 top_p</span>
+                  <label class="toggle-switch">
+                    <input type="checkbox" id="api-remove-top-p-switch" />
+                    <span class="slider"></span>
+                  </label>
+                </label>
+              </div>
+              <div class="form-group">
+                <label class="toggle-switch-label">
+                  <span class="toggle-switch-text">移除 temperature</span>
+                  <label class="toggle-switch">
+                    <input
+                      type="checkbox"
+                      id="api-remove-temperature-switch"
+                    />
+                    <span class="slider"></span>
+                  </label>
+                </label>
+              </div>
+              <div class="form-group">
+                <label>附加主体参数 (YAML/JSON)</label>
+                <textarea
+                  id="api-extra-body-params"
+                  class="moe-input"
+                  rows="4"
+                  placeholder="示例：&#10;top_k: 20&#10;repetition_penalty: 1.1"
+                ></textarea>
+              </div>
+              <div class="form-group">
+                <label>排除主体参数</label>
+                <textarea
+                  id="api-excluded-body-params"
+                  class="moe-input"
+                  rows="3"
+                  placeholder="示例：&#10;- presence_penalty&#10;- frequency_penalty"
+                ></textarea>
+              </div>
+              <div class="form-group">
+                <label>附加请求头 (YAML/JSON)</label>
+                <textarea
+                  id="api-extra-headers"
+                  class="moe-input"
+                  rows="3"
+                  placeholder="示例：&#10;HTTP-Referer: https://example.com&#10;X-Title: EPhone"
+                ></textarea>
+              </div>
               <button id="fetch-models-btn" class="moe-btn-secondary">
                 📡 拉取模型列表
               </button>
@@ -16349,6 +16408,161 @@ lowres, bad anatomy, bad hands, text, error, missing fingers, extra digit, fewer
         // 没有逗号则直接返回原字符串
         return str;
       }
+
+      function parseApiCompatValue(rawValue) {
+        const value = String(rawValue || "").trim();
+        if (!value) return "";
+        if (
+          (value.startsWith('"') && value.endsWith('"')) ||
+          (value.startsWith("'") && value.endsWith("'"))
+        ) {
+          return value.slice(1, -1);
+        }
+        if (value === "true") return true;
+        if (value === "false") return false;
+        if (value === "null") return null;
+        if (/^-?\d+(\.\d+)?$/.test(value)) return Number(value);
+        if (
+          (value.startsWith("{") && value.endsWith("}")) ||
+          (value.startsWith("[") && value.endsWith("]"))
+        ) {
+          try {
+            return JSON.parse(value);
+          } catch (error) {
+            return value;
+          }
+        }
+        return value;
+      }
+
+      function parseApiCompatKeyValueConfig(text) {
+        const source = String(text || "").trim();
+        if (!source) return {};
+        if (source.startsWith("{")) {
+          try {
+            const parsed = JSON.parse(source);
+            return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+              ? parsed
+              : {};
+          } catch (error) {
+            console.warn("API附加参数JSON解析失败，尝试按YAML行解析", error);
+          }
+        }
+
+        return source
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .filter((line) => line && !line.startsWith("#"))
+          .reduce((acc, line) => {
+            const cleanLine = line.replace(/^-+\s*/, "");
+            const separatorIndex = cleanLine.indexOf(":");
+            if (separatorIndex <= 0) return acc;
+            const key = cleanLine.slice(0, separatorIndex).trim();
+            const value = cleanLine.slice(separatorIndex + 1).trim();
+            if (key) acc[key] = parseApiCompatValue(value);
+            return acc;
+          }, {});
+      }
+
+      function parseApiCompatParamList(text) {
+        return String(text || "")
+          .split(/[\r\n,]+/)
+          .map((item) =>
+            item
+              .trim()
+              .replace(/^-+\s*/, "")
+              .replace(/^["']|["']$/g, ""),
+          )
+          .filter(Boolean);
+      }
+
+      function applyApiCompatibilityToChatRequestBody(body) {
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          return body;
+        }
+        const apiConfig = (window.state && window.state.apiConfig) || {};
+        const nextBody = { ...body };
+        const maxTokens = parseInt(apiConfig.maxTokens, 10);
+
+        if (maxTokens > 0 && typeof nextBody.max_tokens === "undefined") {
+          nextBody.max_tokens = maxTokens;
+        }
+
+        Object.assign(
+          nextBody,
+          parseApiCompatKeyValueConfig(apiConfig.extraBodyParams),
+        );
+
+        const excludedParams = new Set(
+          parseApiCompatParamList(apiConfig.excludedBodyParams),
+        );
+        if (apiConfig.removeTopP !== false) {
+          excludedParams.add("top_p");
+        }
+        if (apiConfig.removeTemperature === true) {
+          excludedParams.add("temperature");
+        }
+        excludedParams.forEach((key) => {
+          delete nextBody[key];
+        });
+
+        return nextBody;
+      }
+
+      function mergeApiCompatibilityHeaders(headers, extraHeadersText) {
+        const extraHeaders = parseApiCompatKeyValueConfig(extraHeadersText);
+        if (!Object.keys(extraHeaders).length) return headers;
+
+        const mergedHeaders = new Headers(headers || {});
+        Object.entries(extraHeaders).forEach(([key, value]) => {
+          if (key && value !== null && typeof value !== "undefined") {
+            mergedHeaders.set(key, String(value));
+          }
+        });
+        return mergedHeaders;
+      }
+
+      (function installApiCompatibilityFetchPatch() {
+        if (window.__ephoneApiCompatibilityFetchInstalled) return;
+        window.__ephoneApiCompatibilityFetchInstalled = true;
+        const nativeFetch = window.fetch.bind(window);
+
+        window.fetch = function patchedApiCompatibilityFetch(input, init) {
+          const requestUrl =
+            typeof input === "string" || input instanceof URL
+              ? String(input)
+              : input && input.url;
+
+          if (
+            !requestUrl ||
+            !/\/v1\/chat\/completions(?:\?|$)/.test(requestUrl)
+          ) {
+            return nativeFetch(input, init);
+          }
+
+          const options = init ? { ...init } : {};
+          const apiConfig = (window.state && window.state.apiConfig) || {};
+
+          if (typeof options.body === "string") {
+            try {
+              const parsedBody = JSON.parse(options.body);
+              options.body = JSON.stringify(
+                applyApiCompatibilityToChatRequestBody(parsedBody),
+              );
+            } catch (error) {
+              console.warn("API请求体兼容处理失败，已保留原始请求体", error);
+            }
+          }
+
+          options.headers = mergeApiCompatibilityHeaders(
+            options.headers,
+            apiConfig.extraHeaders,
+          );
+
+          return nativeFetch(input, options);
+        };
+      })();
+
       function isImage(text, content) {
         let currentImageData = content.image_url.url;
         // 提取Base64数据（去掉前缀）
@@ -20900,6 +21114,12 @@ lowres, bad anatomy, bad hands, text, error, missing fingers, extra digit, fewer
             apiKey: "",
             model: "",
             temperature: 0.8, // 新增：为温度设置一个默认值 0.8
+            maxTokens: 2048,
+            removeTopP: true,
+            removeTemperature: false,
+            extraBodyParams: "",
+            excludedBodyParams: "",
+            extraHeaders: "",
             minimaxGroupId: "",
             minimaxApiKey: "",
             minimaxProvider: "cn",
@@ -20910,6 +21130,31 @@ lowres, bad anatomy, bad hands, text, error, missing fingers, extra digit, fewer
           // 兼容旧数据，如果加载的设置里没有温度，也给一个默认值
           if (typeof state.apiConfig.temperature === "undefined") {
             state.apiConfig.temperature = 0.8;
+          }
+          if (typeof state.apiConfig.maxTokens === "undefined") {
+            state.apiConfig.maxTokens = 2048;
+          }
+          if (typeof state.apiConfig.removeTopP === "undefined") {
+            state.apiConfig.removeTopP =
+              state.apiConfig.compatRemoveUnsupportedParams !== false;
+          }
+          if (typeof state.apiConfig.removeTemperature === "undefined") {
+            state.apiConfig.removeTemperature = false;
+          }
+          if (typeof state.apiConfig.extraBodyParams === "undefined") {
+            state.apiConfig.extraBodyParams = "";
+          }
+          if (typeof state.apiConfig.excludedBodyParams === "undefined") {
+            state.apiConfig.excludedBodyParams = "";
+          } else {
+            state.apiConfig.excludedBodyParams = parseApiCompatParamList(
+              state.apiConfig.excludedBodyParams,
+            )
+              .filter((key) => key !== "top_p" && key !== "temperature")
+              .join("\n");
+          }
+          if (typeof state.apiConfig.extraHeaders === "undefined") {
+            state.apiConfig.extraHeaders = "";
           }
 
           state.globalSettings = globalSettings || {
@@ -22136,6 +22381,42 @@ lowres, bad anatomy, bad hands, text, error, missing fingers, extra digit, fewer
               1,
             );
           });
+
+          const maxTokensInput = document.getElementById("api-max-tokens");
+          if (maxTokensInput) {
+            maxTokensInput.value = state.apiConfig.maxTokens || 2048;
+          }
+          const removeTopPSwitch = document.getElementById(
+            "api-remove-top-p-switch",
+          );
+          if (removeTopPSwitch) {
+            removeTopPSwitch.checked = state.apiConfig.removeTopP !== false;
+          }
+          const removeTemperatureSwitch = document.getElementById(
+            "api-remove-temperature-switch",
+          );
+          if (removeTemperatureSwitch) {
+            removeTemperatureSwitch.checked =
+              state.apiConfig.removeTemperature === true;
+          }
+          const extraBodyParamsInput = document.getElementById(
+            "api-extra-body-params",
+          );
+          if (extraBodyParamsInput) {
+            extraBodyParamsInput.value = state.apiConfig.extraBodyParams || "";
+          }
+          const excludedBodyParamsInput = document.getElementById(
+            "api-excluded-body-params",
+          );
+          if (excludedBodyParamsInput) {
+            excludedBodyParamsInput.value =
+              state.apiConfig.excludedBodyParams || "";
+          }
+          const extraHeadersInput =
+            document.getElementById("api-extra-headers");
+          if (extraHeadersInput) {
+            extraHeadersInput.value = state.apiConfig.extraHeaders || "";
+          }
 
           const qualitySlider = document.getElementById("image-quality-slider");
           const qualityValue = document.getElementById("image-quality-value");
@@ -54755,6 +55036,26 @@ ${libraryList}
               state.apiConfig.temperature = parseFloat(
                 document.getElementById("temperature-slider").value,
               );
+              state.apiConfig.maxTokens =
+                parseInt(document.getElementById("api-max-tokens").value, 10) ||
+                2048;
+              state.apiConfig.removeTopP = document.getElementById(
+                "api-remove-top-p-switch",
+              ).checked;
+              state.apiConfig.removeTemperature = document.getElementById(
+                "api-remove-temperature-switch",
+              ).checked;
+              state.apiConfig.extraBodyParams = document
+                .getElementById("api-extra-body-params")
+                .value.trim();
+              state.apiConfig.excludedBodyParams = parseApiCompatParamList(
+                document.getElementById("api-excluded-body-params").value,
+              )
+                .filter((key) => key !== "top_p" && key !== "temperature")
+                .join("\n");
+              state.apiConfig.extraHeaders = document
+                .getElementById("api-extra-headers")
+                .value.trim();
               // 保存 Minimax 设置
               state.apiConfig.minimaxGroupId = document
                 .getElementById("minimax-group-id")
